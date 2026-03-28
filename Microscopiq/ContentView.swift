@@ -27,7 +27,8 @@ struct ContentView: View {
     @State private var burstIntervalText = String(format: "%.1f", ContentView.defaultBurstInterval)
     @State private var burstTask: Task<Void, Never>?
     @State private var burstProgress = 0
-    @State private var captureIndicatorVisible = false
+    @State private var flashOpacity = 0.0
+    @State private var flashTask: Task<Void, Never>?
     @FocusState private var focusedField: FocusedField?
 
     private enum FocusedField: Hashable {
@@ -36,44 +37,25 @@ struct ContentView: View {
     }
 
     var body: some View {
-        ZStack {
-            Color.black
-            VideoPreviewView(session: camera.session)
-                .frame(maxWidth: .infinity, maxHeight: .infinity)
+        VStack(spacing: 0) {
+            ZStack {
+                Color.black
+                VideoPreviewView(session: camera.session)
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
 
-            VStack {
-                HStack(alignment: .top, spacing: 16) {
-                    controlPanel
-                    Spacer()
-                    captureIndicator
+                if let message = camera.errorMessage {
+                    Text(message)
+                        .foregroundStyle(.black)
+                        .padding()
+                        .background(.white.opacity(0.72))
                 }
-                .padding(20)
-
-                Spacer()
             }
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
 
-            if let message = camera.errorMessage {
-                Text(message)
-                    .foregroundStyle(.black)
-                    .padding()
-                    .background(.white.opacity(0.72))
-            }
-
-            Button("Handle Capture") {
-                handlePrimaryAction()
-            }
-            .keyboardShortcut(.defaultAction)
-            .opacity(0.01)
-            .frame(width: 1, height: 1)
-            .accessibilityLabel("Capture")
-
-            Button("Cancel Burst") {
-                cancelBurst(clearError: false)
-            }
-            .keyboardShortcut(.space, modifiers: [])
-            .opacity(0.01)
-            .frame(width: 1, height: 1)
-            .accessibilityLabel("Cancel Burst")
+            controlBar
+        }
+        .overlay {
+            keyboardShortcuts
         }
         .onAppear {
             camera.start()
@@ -91,8 +73,29 @@ struct ContentView: View {
     }
 
     @MainActor
-    private var controlPanel: some View {
-        VStack(alignment: .leading, spacing: 14) {
+    private var keyboardShortcuts: some View {
+        ZStack {
+            Button("Handle Capture") {
+                handlePrimaryAction()
+            }
+            .keyboardShortcut(.defaultAction)
+            .opacity(0.01)
+            .frame(width: 1, height: 1)
+            .accessibilityLabel("Capture")
+
+            Button("Cancel Burst") {
+                cancelBurst(clearError: false)
+            }
+            .keyboardShortcut(.space, modifiers: [])
+            .opacity(0.01)
+            .frame(width: 1, height: 1)
+            .accessibilityLabel("Cancel Burst")
+        }
+    }
+
+    @MainActor
+    private var controlBar: some View {
+        HStack(alignment: .center, spacing: 20) {
             Picker("Mode", selection: $captureMode) {
                 ForEach(CaptureMode.allCases) { mode in
                     Text(mode.title).tag(mode)
@@ -101,12 +104,8 @@ struct ContentView: View {
             .pickerStyle(.segmented)
             .disabled(burstTask != nil)
 
-            Text(captureMode == .normal ? "Press Return to capture one photo." : "Press Return to start burst. Press Space to cancel.")
-                .font(.system(size: 12))
-                .foregroundStyle(.black.opacity(0.72))
-
             if captureMode == .burst {
-                VStack(alignment: .leading, spacing: 10) {
+                HStack(alignment: .center, spacing: 14) {
                     burstSettingField(
                         title: "Images",
                         text: $burstCountText,
@@ -124,35 +123,26 @@ struct ContentView: View {
                         isDisabled: burstTask != nil,
                         onSubmit: sanitizeBurstInterval
                     )
-
-                    if burstTask != nil {
-                        Text("Burst in progress \(burstProgress)/\(burstCount)")
-                            .font(.system(size: 12, weight: .medium))
-                            .foregroundStyle(.black.opacity(0.86))
-                    }
                 }
             }
-        }
-        .padding(16)
-        .frame(maxWidth: 320, alignment: .leading)
-        .background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: 18, style: .continuous))
-    }
 
-    @MainActor
-    private var captureIndicator: some View {
-        Circle()
-            .fill(.black)
-            .frame(width: 12, height: 12)
-            .overlay {
-                Circle()
-                    .stroke(.black.opacity(0.25), lineWidth: 8)
-                    .scaleEffect(captureIndicatorVisible ? 1.8 : 0.9)
-                    .opacity(captureIndicatorVisible ? 0 : 0.45)
+            Spacer(minLength: 0)
+
+            if captureMode == .burst, burstTask != nil {
+                Text("Burst in progress \(burstProgress)/\(burstCount)")
+                    .font(.system(size: 12, weight: .medium))
+                    .foregroundStyle(.primary.opacity(0.86))
             }
-            .opacity(captureIndicatorVisible ? 0.95 : 0.22)
-            .animation(.easeOut(duration: 0.32), value: captureIndicatorVisible)
-            .padding(12)
-            .background(.white.opacity(0.34), in: Circle())
+        }
+        .padding(.horizontal, 20)
+        .padding(.vertical, 16)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(.regularMaterial)
+        .overlay {
+            Color.red
+                .opacity(flashOpacity)
+                .allowsHitTesting(false)
+        }
     }
 
     @MainActor
@@ -164,7 +154,7 @@ struct ContentView: View {
         isDisabled: Bool,
         onSubmit: @escaping () -> Void
     ) -> some View {
-        VStack(alignment: .leading, spacing: 4) {
+        HStack(alignment: .center, spacing: 8) {
             Text(title)
                 .font(.system(size: 12, weight: .semibold))
                 .foregroundStyle(.black.opacity(0.8))
@@ -213,10 +203,26 @@ struct ContentView: View {
         camera.setErrorMessage(nil)
         do {
             let image = try await camera.capturePhoto()
+            triggerCaptureFlash()
             try ImageSaveService.savePNG(image)
-            showCaptureIndicator()
         } catch {
             camera.setErrorMessage(error.localizedDescription)
+        }
+    }
+
+    @MainActor
+    private func triggerCaptureFlash() {
+        flashTask?.cancel()
+        flashTask = Task {
+            withAnimation(.easeInOut(duration: 0.1)) {
+                flashOpacity = 1
+            }
+
+            try? await Task.sleep(nanoseconds: 100_000_000)
+
+            withAnimation(.easeInOut(duration: 0.1)) {
+                flashOpacity = 0
+            }
         }
     }
 
@@ -310,18 +316,6 @@ struct ContentView: View {
 
     private func formattedInterval(_ value: Double) -> String {
         String(format: "%.1f", value)
-    }
-
-    @MainActor
-    private func showCaptureIndicator() {
-        captureIndicatorVisible = true
-
-        Task {
-            try? await Task.sleep(nanoseconds: 220_000_000)
-            await MainActor.run {
-                captureIndicatorVisible = false
-            }
-        }
     }
 }
 

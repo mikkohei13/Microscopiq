@@ -16,6 +16,8 @@ final class PreviewContainerView: NSView {
     override init(frame frameRect: NSRect) {
         super.init(frame: frameRect)
         wantsLayer = true
+        layer = CALayer()
+        layer?.backgroundColor = NSColor.black.cgColor
         previewLayer.videoGravity = .resizeAspect
     }
 

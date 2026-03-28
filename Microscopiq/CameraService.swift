@@ -29,7 +29,7 @@ final class CameraService: ObservableObject, @unchecked Sendable {
 
     private let photoOutput = AVCapturePhotoOutput()
     private let sessionQueue = DispatchQueue(label: "Microscopiq.CameraService.session")
-    private var inFlightPhotoDelegate: PhotoCaptureDelegate?
+    private var inFlightPhotoDelegates: [Int64: PhotoCaptureDelegate] = [:]
     private var isConfigured = false
 
     func setErrorMessage(_ text: String?) {
@@ -70,24 +70,22 @@ final class CameraService: ObservableObject, @unchecked Sendable {
         return try await withCheckedThrowingContinuation { continuation in
             sessionQueue.async { [service = self] in
                 let settings = AVCapturePhotoSettings()
-                settings.maxPhotoDimensions = service.photoOutput.maxPhotoDimensions
-
-                let delegate = PhotoCaptureDelegate { [weak service, continuation] result in
-                    if let service {
-                        service.sessionQueue.async { [service] in
-                            service.inFlightPhotoDelegate = nil
-                        }
-                    }
-
-                    switch result {
-                    case .success(let image):
-                        continuation.resume(returning: image)
-                    case .failure(let error):
-                        continuation.resume(throwing: error)
-                    }
+                if service.photoOutput.maxPhotoDimensions.width > 0,
+                   service.photoOutput.maxPhotoDimensions.height > 0 {
+                    settings.maxPhotoDimensions = service.photoOutput.maxPhotoDimensions
                 }
 
-                service.inFlightPhotoDelegate = delegate
+                let delegate = PhotoCaptureDelegate(
+                    continuation: continuation,
+                    cleanup: { [weak service] uniqueID in
+                        guard let service else { return }
+                        service.sessionQueue.async { [service] in
+                            service.inFlightPhotoDelegates.removeValue(forKey: uniqueID)
+                        }
+                    }
+                )
+
+                service.inFlightPhotoDelegates[settings.uniqueID] = delegate
                 service.photoOutput.capturePhoto(with: settings, delegate: delegate)
             }
         }
@@ -141,6 +139,7 @@ final class CameraService: ObservableObject, @unchecked Sendable {
                     return
                 }
                 service.session.addOutput(service.photoOutput)
+                service.photoOutput.maxPhotoQualityPrioritization = .quality
                 service.isConfigured = true
                 continuation.resume()
             }
@@ -177,10 +176,18 @@ final class CameraService: ObservableObject, @unchecked Sendable {
 }
 
 private final class PhotoCaptureDelegate: NSObject, AVCapturePhotoCaptureDelegate {
-    private let completion: (Result<NSImage, Error>) -> Void
+    private let continuation: CheckedContinuation<NSImage, Error>
+    private let cleanup: (Int64) -> Void
+    private var capturedImage: NSImage?
+    private var processingError: Error?
+    private var completed = false
 
-    init(completion: @escaping (Result<NSImage, Error>) -> Void) {
-        self.completion = completion
+    init(
+        continuation: CheckedContinuation<NSImage, Error>,
+        cleanup: @escaping (Int64) -> Void
+    ) {
+        self.continuation = continuation
+        self.cleanup = cleanup
     }
 
     func photoOutput(
@@ -189,22 +196,48 @@ private final class PhotoCaptureDelegate: NSObject, AVCapturePhotoCaptureDelegat
         error: Error?
     ) {
         if let error {
-            completion(.failure(error))
+            processingError = error
             return
         }
 
         if let cgImage = photo.cgImageRepresentation() {
-            let image = NSImage(cgImage: cgImage, size: .zero)
-            completion(.success(image))
+            capturedImage = NSImage(cgImage: cgImage, size: .zero)
             return
         }
 
         if let data = photo.fileDataRepresentation(),
            let image = NSImage(data: data) {
-            completion(.success(image))
+            capturedImage = image
             return
         }
 
-        completion(.failure(CameraServiceError.noImageData))
+        processingError = CameraServiceError.noImageData
+    }
+
+    func photoOutput(
+        _ output: AVCapturePhotoOutput,
+        didFinishCaptureFor resolvedSettings: AVCaptureResolvedPhotoSettings,
+        error: Error?
+    ) {
+        guard !completed else { return }
+        completed = true
+        defer { cleanup(resolvedSettings.uniqueID) }
+
+        if let error {
+            continuation.resume(throwing: error)
+            return
+        }
+
+        if let processingError {
+            continuation.resume(throwing: processingError)
+            return
+        }
+
+        guard let capturedImage else {
+            continuation.resume(throwing: CameraServiceError.noImageData)
+            return
+        }
+
+        continuation.resume(returning: capturedImage)
     }
 }
