@@ -21,72 +21,67 @@ enum CameraServiceError: LocalizedError {
     }
 }
 
-final class CameraService: ObservableObject, @unchecked Sendable {
-    let session = AVCaptureSession()
+@MainActor
+final class CameraService: ObservableObject {
+    let session: AVCaptureSession
 
     @Published private(set) var errorMessage: String?
     @Published private(set) var isSessionRunning = false
+    @Published private(set) var previewAspectRatio: CGFloat = 4.0 / 3.0
 
-    private let photoOutput = AVCapturePhotoOutput()
     private let sessionQueue = DispatchQueue(label: "Microscopiq.CameraService.session")
-    private var inFlightPhotoDelegates: [Int64: PhotoCaptureDelegate] = [:]
-    private var isConfigured = false
+    private let sessionCoordinator: SessionCoordinator
+
+    init() {
+        let session = AVCaptureSession()
+        self.session = session
+        let sessionCoordinator = SessionCoordinator(session: session)
+        self.sessionCoordinator = sessionCoordinator
+        sessionCoordinator.reportEvent = { [weak self] event in
+            Task { @MainActor [weak self] in
+                self?.handle(event)
+            }
+        }
+    }
 
     func setErrorMessage(_ text: String?) {
-        updateErrorMessage(text)
+        errorMessage = text
     }
 
     func start() {
-        updateErrorMessage(nil)
+        errorMessage = nil
 
         Task {
             do {
                 guard try await ensureCameraAccess() else {
-                    updateErrorMessage(CameraServiceError.cameraAccessDenied.localizedDescription)
+                    errorMessage = CameraServiceError.cameraAccessDenied.localizedDescription
                     return
                 }
 
                 try await configureSessionIfNeeded()
                 try await startSessionIfNeeded()
             } catch {
-                updateErrorMessage(error.localizedDescription)
+                errorMessage = error.localizedDescription
             }
         }
     }
 
     func stop() {
-        sessionQueue.async { [service = self] in
-            guard service.session.isRunning else { return }
-            service.session.stopRunning()
-            service.updateSessionRunning(false)
+        let sessionCoordinator = sessionCoordinator
+        sessionQueue.async {
+            sessionCoordinator.stop()
         }
     }
 
     func capturePhoto() async throws -> NSImage {
-        guard session.isRunning else {
+        guard isSessionRunning else {
             throw CameraServiceError.captureFailed("Camera is not running.")
         }
 
         return try await withCheckedThrowingContinuation { continuation in
-            sessionQueue.async { [service = self] in
-                let settings = AVCapturePhotoSettings()
-                if service.photoOutput.maxPhotoDimensions.width > 0,
-                   service.photoOutput.maxPhotoDimensions.height > 0 {
-                    settings.maxPhotoDimensions = service.photoOutput.maxPhotoDimensions
-                }
-
-                let delegate = PhotoCaptureDelegate(
-                    continuation: continuation,
-                    cleanup: { [weak service] uniqueID in
-                        guard let service else { return }
-                        service.sessionQueue.async { [service] in
-                            service.inFlightPhotoDelegates.removeValue(forKey: uniqueID)
-                        }
-                    }
-                )
-
-                service.inFlightPhotoDelegates[settings.uniqueID] = delegate
-                service.photoOutput.capturePhoto(with: settings, delegate: delegate)
+            let sessionCoordinator = sessionCoordinator
+            sessionQueue.async {
+                sessionCoordinator.capturePhoto(continuation: continuation)
             }
         }
     }
@@ -106,72 +101,232 @@ final class CameraService: ObservableObject, @unchecked Sendable {
 
     private func configureSessionIfNeeded() async throws {
         try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, Error>) in
-            sessionQueue.async { [service = self] in
-                guard !service.isConfigured else {
-                    continuation.resume()
-                    return
-                }
-
-                service.session.beginConfiguration()
-                defer { service.session.commitConfiguration() }
-
-                service.session.sessionPreset = .photo
-
-                guard let device = AVCaptureDevice.default(for: .video) else {
-                    continuation.resume(throwing: CameraServiceError.noVideoDevice)
-                    return
-                }
-
+            let sessionCoordinator = sessionCoordinator
+            sessionQueue.async {
                 do {
-                    let input = try AVCaptureDeviceInput(device: device)
-                    guard service.session.canAddInput(input) else {
-                        continuation.resume(throwing: CameraServiceError.cannotAddInput)
-                        return
-                    }
-                    service.session.addInput(input)
+                    try sessionCoordinator.configureSessionIfNeeded()
+                    continuation.resume()
                 } catch {
                     continuation.resume(throwing: error)
-                    return
                 }
-
-                guard service.session.canAddOutput(service.photoOutput) else {
-                    continuation.resume(throwing: CameraServiceError.cannotAddPhotoOutput)
-                    return
-                }
-                service.session.addOutput(service.photoOutput)
-                service.photoOutput.maxPhotoQualityPrioritization = .quality
-                service.isConfigured = true
-                continuation.resume()
             }
         }
     }
 
     private func startSessionIfNeeded() async throws {
         try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, Error>) in
-            sessionQueue.async { [service = self] in
-                guard !service.session.isRunning else {
-                    service.updateSessionRunning(true)
-                    continuation.resume()
-                    return
-                }
-
-                service.session.startRunning()
-                service.updateSessionRunning(service.session.isRunning)
+            let sessionCoordinator = sessionCoordinator
+            sessionQueue.async {
+                sessionCoordinator.startSessionIfNeeded()
                 continuation.resume()
             }
         }
     }
 
-    private func updateErrorMessage(_ text: String?) {
-        DispatchQueue.main.async {
-            self.errorMessage = text
+    private func handle(_ event: SessionEvent) {
+        switch event {
+        case .errorMessage(let message):
+            errorMessage = message
+        case .sessionRunning(let isRunning):
+            isSessionRunning = isRunning
+        case .previewAspectRatio(let ratio):
+            previewAspectRatio = ratio
         }
     }
+}
 
-    private func updateSessionRunning(_ running: Bool) {
-        DispatchQueue.main.async {
-            self.isSessionRunning = running
+private enum SessionEvent: Sendable {
+    case errorMessage(String?)
+    case sessionRunning(Bool)
+    case previewAspectRatio(CGFloat)
+}
+
+private final class SessionCoordinator: @unchecked Sendable {
+    private let session: AVCaptureSession
+    private let photoOutput = AVCapturePhotoOutput()
+    var reportEvent: @Sendable (SessionEvent) -> Void = { _ in }
+
+    private var inFlightPhotoDelegates: [Int64: PhotoCaptureDelegate] = [:]
+    private var isConfigured = false
+    private var connectedDevice: AVCaptureDevice?
+    private var sessionNotificationObservers: [NSObjectProtocol] = []
+    private var sessionNotificationsRegistered = false
+
+    init(session: AVCaptureSession) {
+        self.session = session
+    }
+
+    func stop() {
+        unregisterSessionNotificationsLocked()
+        guard session.isRunning else { return }
+        session.stopRunning()
+        report(.sessionRunning(false))
+    }
+
+    func capturePhoto(continuation: CheckedContinuation<NSImage, Error>) {
+        let settings = AVCapturePhotoSettings()
+        if photoOutput.maxPhotoDimensions.width > 0,
+           photoOutput.maxPhotoDimensions.height > 0 {
+            settings.maxPhotoDimensions = photoOutput.maxPhotoDimensions
         }
+
+        let delegate = PhotoCaptureDelegate(
+            continuation: continuation,
+            cleanup: { [weak self] uniqueID in
+                self?.inFlightPhotoDelegates.removeValue(forKey: uniqueID)
+            }
+        )
+
+        inFlightPhotoDelegates[settings.uniqueID] = delegate
+        photoOutput.capturePhoto(with: settings, delegate: delegate)
+    }
+
+    func configureSessionIfNeeded() throws {
+        guard !isConfigured else { return }
+
+        session.beginConfiguration()
+        defer { session.commitConfiguration() }
+
+        session.sessionPreset = .photo
+
+        guard let device = AVCaptureDevice.default(for: .video) else {
+            throw CameraServiceError.noVideoDevice
+        }
+
+        let dimensions = CMVideoFormatDescriptionGetDimensions(device.activeFormat.formatDescription)
+        if dimensions.width > 0, dimensions.height > 0 {
+            report(.previewAspectRatio(CGFloat(dimensions.width) / CGFloat(dimensions.height)))
+        }
+
+        do {
+            let input = try AVCaptureDeviceInput(device: device)
+            guard session.canAddInput(input) else {
+                throw CameraServiceError.cannotAddInput
+            }
+            session.addInput(input)
+            connectedDevice = device
+        } catch {
+            throw error
+        }
+
+        guard session.canAddOutput(photoOutput) else {
+            throw CameraServiceError.cannotAddPhotoOutput
+        }
+        session.addOutput(photoOutput)
+        photoOutput.maxPhotoQualityPrioritization = .quality
+        isConfigured = true
+    }
+
+    func startSessionIfNeeded() {
+        guard !session.isRunning else {
+            report(.sessionRunning(true))
+            registerSessionNotificationsLocked()
+            return
+        }
+
+        session.startRunning()
+        report(.sessionRunning(session.isRunning))
+        registerSessionNotificationsLocked()
+    }
+
+    private func registerSessionNotificationsLocked() {
+        guard !sessionNotificationsRegistered else { return }
+        guard connectedDevice != nil else { return }
+
+        let center = NotificationCenter.default
+        let captureSession = session
+        let device = connectedDevice
+
+        let runtimeError = center.addObserver(
+            forName: AVCaptureSession.runtimeErrorNotification,
+            object: captureSession,
+            queue: nil
+        ) { [weak self] notification in
+            self?.handleRuntimeErrorNotification(notification)
+        }
+        sessionNotificationObservers.append(runtimeError)
+
+        if let device {
+            let disconnected = center.addObserver(
+                forName: AVCaptureDevice.wasDisconnectedNotification,
+                object: device,
+                queue: nil
+            ) { [weak self] notification in
+                self?.handleDeviceDisconnectedNotification(notification)
+            }
+            sessionNotificationObservers.append(disconnected)
+        }
+
+        let interrupted = center.addObserver(
+            forName: AVCaptureSession.wasInterruptedNotification,
+            object: captureSession,
+            queue: nil
+        ) { [weak self] notification in
+            self?.handleSessionInterruptedNotification(notification)
+        }
+        sessionNotificationObservers.append(interrupted)
+
+        let interruptionEnded = center.addObserver(
+            forName: AVCaptureSession.interruptionEndedNotification,
+            object: captureSession,
+            queue: nil
+        ) { [weak self] notification in
+            self?.handleSessionInterruptionEndedNotification(notification)
+        }
+        sessionNotificationObservers.append(interruptionEnded)
+
+        sessionNotificationsRegistered = true
+    }
+
+    private func unregisterSessionNotificationsLocked() {
+        guard sessionNotificationsRegistered else { return }
+        for observer in sessionNotificationObservers {
+            NotificationCenter.default.removeObserver(observer)
+        }
+        sessionNotificationObservers.removeAll()
+        sessionNotificationsRegistered = false
+    }
+
+    private func handleRuntimeErrorNotification(_ notification: Notification) {
+        let message: String
+        if let error = notification.userInfo?[AVCaptureSessionErrorKey] as? Error {
+            message = "Camera error: \(error.localizedDescription)"
+        } else {
+            message = "Camera session error."
+        }
+        report(.errorMessage(message))
+        report(.sessionRunning(session.isRunning))
+    }
+
+    private func handleDeviceDisconnectedNotification(_ notification: Notification) {
+        guard let disconnected = notification.object as? AVCaptureDevice,
+              let connected = connectedDevice,
+              disconnected.uniqueID == connected.uniqueID else {
+            return
+        }
+        report(.errorMessage("Camera disconnected. Reconnect the USB device, then close and reopen this window."))
+        if session.isRunning {
+            session.stopRunning()
+        }
+        report(.sessionRunning(false))
+    }
+
+    private func handleSessionInterruptedNotification(_: Notification) {
+        report(.errorMessage("Camera session was interrupted."))
+        report(.sessionRunning(session.isRunning))
+    }
+
+    private func handleSessionInterruptionEndedNotification(_ notification: Notification) {
+        guard notification.object as? AVCaptureSession === session else { return }
+        report(.errorMessage(nil))
+        if !session.isRunning {
+            session.startRunning()
+        }
+        report(.sessionRunning(session.isRunning))
+    }
+
+    private func report(_ event: SessionEvent) {
+        reportEvent(event)
     }
 }
 
