@@ -26,6 +26,18 @@ struct ContentView: View {
         case calibrated
     }
 
+    struct MeasurementLine: Identifiable, Equatable {
+        let id: UUID
+        var startPoint: CGPoint
+        var endPoint: CGPoint
+
+        init(id: UUID = UUID(), startPoint: CGPoint, endPoint: CGPoint) {
+            self.id = id
+            self.startPoint = startPoint
+            self.endPoint = endPoint
+        }
+    }
+
     private enum FocusedField: Hashable {
         case burstCount
         case burstInterval
@@ -48,6 +60,8 @@ struct ContentView: View {
     @State private var calibrationStartPoint = CGPoint(x: 0.25, y: 0.5)
     @State private var calibrationEndPoint = CGPoint(x: 0.75, y: 0.5)
     @State private var calibratedImageWidthMillimeters: Int?
+    @State private var isMeasurementModeEnabled = false
+    @State private var measurementLines: [MeasurementLine] = []
     @FocusState private var focusedField: FocusedField?
 
     var body: some View {
@@ -199,6 +213,28 @@ struct ContentView: View {
                 }
                 .disabled(calibrationScaleFactor == nil)
             }
+
+            if calibrationState == .calibrated, calibrationScaleFactor != nil {
+                if isMeasurementModeEnabled {
+                    Text("Drag on image to add a measurement")
+                        .font(.system(size: 12, weight: .medium))
+                        .foregroundStyle(.primary.opacity(0.8))
+
+                    Button("Clear") {
+                        measurementLines.removeAll()
+                    }
+                    .disabled(measurementLines.isEmpty)
+
+                    Button("Done") {
+                        isMeasurementModeEnabled = false
+                    }
+                } else {
+                    Button("Measure") {
+                        isMeasurementModeEnabled = true
+                    }
+                    .disabled(burstTask != nil)
+                }
+            }
         }
     }
 
@@ -259,6 +295,15 @@ struct ContentView: View {
                     showsHandles: calibrationState == .adjusting,
                     referenceLineLength: oneMillimeterLength,
                     showsReferenceLine: calibrationState == .calibrated && oneMillimeterLength > 0
+                )
+            }
+
+            if isMeasurementModeEnabled, let calibrationScaleFactor {
+                MeasurementOverlayView(
+                    imageRect: imageRect,
+                    lines: $measurementLines,
+                    millimetersPerNormalizedUnit: calibrationScaleFactor,
+                    aspectRatio: camera.previewAspectRatio
                 )
             }
         }
@@ -428,6 +473,8 @@ struct ContentView: View {
         calibrationMillimetersText = calibrationMillimeters.map(String.init) ?? ""
         calibrationMillimeters = nil
         calibratedImageWidthMillimeters = nil
+        isMeasurementModeEnabled = false
+        measurementLines.removeAll()
         calibrationStartPoint = CGPoint(x: 0.25, y: 0.5)
         calibrationEndPoint = CGPoint(x: 0.75, y: 0.5)
         calibrationState = .enteringSize
@@ -438,6 +485,8 @@ struct ContentView: View {
         calibrationMillimetersText = ""
         calibrationMillimeters = nil
         calibratedImageWidthMillimeters = nil
+        isMeasurementModeEnabled = false
+        measurementLines.removeAll()
         calibrationState = .inactive
         focusedField = nil
     }
@@ -448,6 +497,8 @@ struct ContentView: View {
 
         calibrationMillimeters = parsedCalibrationMillimeters
         calibratedImageWidthMillimeters = nil
+        isMeasurementModeEnabled = false
+        measurementLines.removeAll()
         calibrationStartPoint = CGPoint(x: 0.25, y: 0.5)
         calibrationEndPoint = CGPoint(x: 0.75, y: 0.5)
         calibrationState = .adjusting
@@ -638,6 +689,149 @@ private struct DualReferenceLine: View {
                 .shadow(color: .white.opacity(0.95), radius: 2)
                 .shadow(color: .white.opacity(0.95), radius: 4)
         }
+    }
+}
+
+private struct MeasurementOverlayView: View {
+    let imageRect: CGRect
+    @Binding var lines: [ContentView.MeasurementLine]
+    let millimetersPerNormalizedUnit: Double
+    let aspectRatio: CGFloat
+
+    @State private var draftLineID: UUID?
+
+    private let handleDiameter: CGFloat = 16
+
+    var body: some View {
+        ZStack {
+            Color.clear
+                .contentShape(Rectangle())
+                .gesture(drawingGesture)
+
+            ForEach($lines) { $line in
+                lineView(for: $line)
+            }
+        }
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+    }
+
+    private func lineView(for line: Binding<ContentView.MeasurementLine>) -> some View {
+        let start = point(for: line.wrappedValue.startPoint)
+        let end = point(for: line.wrappedValue.endPoint)
+        let labelPoint = CGPoint(x: (start.x + end.x) / 2, y: (start.y + end.y) / 2)
+
+        return ZStack {
+            Path { path in
+                path.move(to: start)
+                path.addLine(to: end)
+            }
+            .stroke(.green, style: StrokeStyle(lineWidth: 3, lineCap: .round))
+            .shadow(color: .black.opacity(0.45), radius: 4)
+
+            measurementLabel(for: line.wrappedValue)
+                .position(labelPosition(for: labelPoint))
+
+            handle(for: line.startPoint)
+            handle(for: line.endPoint)
+        }
+    }
+
+    private func measurementLabel(for line: ContentView.MeasurementLine) -> some View {
+        Text(formattedMeasurement(for: line))
+            .font(.system(size: 12, weight: .semibold))
+            .foregroundStyle(.white)
+            .padding(.horizontal, 10)
+            .padding(.vertical, 6)
+            .background(.black.opacity(0.72), in: Capsule())
+            .allowsHitTesting(false)
+    }
+
+    private func handle(for binding: Binding<CGPoint>) -> some View {
+        Circle()
+            .fill(.white)
+            .overlay {
+                Circle()
+                    .stroke(.green, lineWidth: 3)
+            }
+            .frame(width: handleDiameter, height: handleDiameter)
+            .contentShape(Circle())
+            .position(point(for: binding.wrappedValue))
+            .gesture(
+                DragGesture(minimumDistance: 0)
+                    .onChanged { value in
+                        binding.wrappedValue = normalizedPoint(for: value.location)
+                    }
+            )
+    }
+
+    private var drawingGesture: some Gesture {
+        DragGesture(minimumDistance: 0)
+            .onChanged { value in
+                guard imageRect.contains(value.startLocation) || draftLineID != nil else { return }
+
+                let startPoint = normalizedPoint(for: value.startLocation)
+                let endPoint = normalizedPoint(for: value.location)
+
+                if let draftLineID,
+                   let index = lines.firstIndex(where: { $0.id == draftLineID }) {
+                    lines[index].endPoint = endPoint
+                } else {
+                    let line = ContentView.MeasurementLine(startPoint: startPoint, endPoint: endPoint)
+                    lines.append(line)
+                    draftLineID = line.id
+                }
+            }
+            .onEnded { value in
+                guard let draftLineID else { return }
+                defer { self.draftLineID = nil }
+
+                let endPoint = normalizedPoint(for: value.location)
+                if let index = lines.firstIndex(where: { $0.id == draftLineID }) {
+                    lines[index].endPoint = endPoint
+                    let length = measurementLength(for: lines[index])
+                    if length < 0.01 {
+                        lines.remove(at: index)
+                    }
+                }
+            }
+    }
+
+    private func measurementLength(for line: ContentView.MeasurementLine) -> Double {
+        let dx = Double(line.endPoint.x - line.startPoint.x)
+        let dy = Double(line.endPoint.y - line.startPoint.y)
+        let adjustedDy = dy / Double(aspectRatio)
+        let normalizedLength = sqrt((dx * dx) + (adjustedDy * adjustedDy))
+        return normalizedLength * millimetersPerNormalizedUnit
+    }
+
+    private func formattedMeasurement(for line: ContentView.MeasurementLine) -> String {
+        String(format: "%.2f mm", measurementLength(for: line))
+    }
+
+    private func labelPosition(for point: CGPoint) -> CGPoint {
+        CGPoint(
+            x: min(max(point.x, imageRect.minX + 50), imageRect.maxX - 50),
+            y: min(max(point.y - 18, imageRect.minY + 18), imageRect.maxY - 18)
+        )
+    }
+
+    private func point(for normalizedPoint: CGPoint) -> CGPoint {
+        CGPoint(
+            x: imageRect.minX + (normalizedPoint.x * imageRect.width),
+            y: imageRect.minY + (normalizedPoint.y * imageRect.height)
+        )
+    }
+
+    private func normalizedPoint(for location: CGPoint) -> CGPoint {
+        guard imageRect.width > 0, imageRect.height > 0 else { return .zero }
+
+        let clampedX = min(max(location.x, imageRect.minX), imageRect.maxX)
+        let clampedY = min(max(location.y, imageRect.minY), imageRect.maxY)
+
+        return CGPoint(
+            x: (clampedX - imageRect.minX) / imageRect.width,
+            y: (clampedY - imageRect.minY) / imageRect.height
+        )
     }
 }
 
