@@ -1,5 +1,7 @@
 # Microscopiq
 
+**Replaced by in-browser app https://github.com/mikkohei13/microscopiq-web**
+
 macOS app for capturing still images from a microscope camera with a live preview.
 
 **Capture:** Single shot or burst (number of frames and interval between frames are configurable). Primary capture is bound to Return; Space cancels an in-progress burst.
